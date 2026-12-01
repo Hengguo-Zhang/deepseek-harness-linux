@@ -148,10 +148,10 @@ index 00000000..5fdbd1a8
 +}
 diff --git a/apps/desktop/scripts/linux-electron-builder.mjs b/apps/desktop/scripts/linux-electron-builder.mjs
 new file mode 100644
-index 00000000..bec95706
+index 00000000..c1bb374a
 --- /dev/null
 +++ b/apps/desktop/scripts/linux-electron-builder.mjs
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,106 @@
 +/** Linux-only package configuration; macOS and Windows retain their upstream release path. */
 +import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 +import { join, relative, resolve, sep } from 'node:path'
@@ -204,7 +204,9 @@ index 00000000..bec95706
 +    electronDist: paths.electron,
 +    electronFuses: { runAsNode: true },
 +    asar: true,
-+    asarUnpack: ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg'],
++    asarUnpack: ['**/*.{node,dylib,dll,so,exe}', '**/*.so.*', '**/spawn-helper', '**/@vscode/ripgrep-*/bin/rg',
++      // Plain-Node sidecar modules: Sharp and its native closure must stay outside app.asar.
++      '**/node_modules/sharp/**/*', '**/node_modules/@img/**/*', '**/node_modules/detect-libc/**/*', '**/node_modules/semver/**/*'],
 +    files: [
 +      'lib/main.js', 'lib/welcome/**/*', 'lib/preload-*.cjs', 'renderer/**/*', 'package.json',
 +      { from: paths.dsh, to: 'dsh', filter: ['**/*'] },
@@ -215,6 +217,8 @@ index 00000000..bec95706
 +      { from: join(APP_ROOT, 'resources/icon.png'), to: 'icon.png' },
 +      // Linux status notifiers consume a PNG; the window and About panel keep the square app icon.
 +      { from: join(APP_ROOT, 'resources/icon-windows.png'), to: 'tray.png' },
++      // A plain-Node runtime and the Sharp worker keep libvips' GLib out of Electron's process.
++      { from: join(paths.root, 'image-sidecar'), to: 'image-sidecar' },
 +    ],
 +    linux: {
 +      executableName: 'deepseek-harness',
@@ -329,6 +333,134 @@ index e6722749..c2387b66 100644
    const runnerLabel = resolveDesktopRetentionRunner(env)
    const windows = target === 'win-x64'
    const platform = windows ? 'win32' : 'darwin'
+diff --git a/apps/desktop/scripts/sharp-sidecar.cjs b/apps/desktop/scripts/sharp-sidecar.cjs
+new file mode 100644
+index 00000000..4e14f4f9
+--- /dev/null
++++ b/apps/desktop/scripts/sharp-sidecar.cjs
+@@ -0,0 +1,122 @@
++/** Plain-Node Sharp worker for the Linux desktop Host; this process never loads Electron's GLib. */
++
++'use strict'
++
++const { join } = require('node:path')
++const { Buffer } = require('node:buffer')
++
++const modules = process.env.DSH_IMAGE_SIDECAR_MODULES
++if (typeof modules !== 'string' || modules === '') throw new Error('DSH_IMAGE_SIDECAR_MODULES is required')
++// Plain Node cannot read app.asar, so the Host points this at the unpacked runtime closure.
++const sharp = require(join(modules, 'sharp'))
++
++const HEADER_LENGTH_BYTES = 4
++
++/**
++ * Replace metadata bytes with JSON-safe values while preserving property presence.
++ * Attachment admission only inspects whether retained metadata exists, never its bytes.
++ * @param {unknown} value - Sharp metadata value.
++ * @returns {unknown} JSON-safe projection.
++ */
++function jsonSafe(value) {
++  if (value === undefined) return undefined
++  if (Buffer.isBuffer(value)) return value.toString('base64')
++  if (Array.isArray(value)) return value.map(item => jsonSafe(item))
++  if (value !== null && typeof value === 'object') {
++    const projected = {}
++    for (const [key, item] of Object.entries(value)) {
++      const mapped = jsonSafe(item)
++      if (mapped !== undefined) projected[key] = mapped
++    }
++    return projected
++  }
++  return value
++}
++
++/**
++ * Replay one recorded pipeline and run its terminal operation.
++ * @param {object} header - Request header with decode options, operations, and terminal.
++ * @param {Buffer} input - Complete encoded image bytes.
++ * @returns {Promise<{ bytes?: Buffer, info?: object, metadata?: unknown }>} Terminal result.
++ */
++async function execute(header, input) {
++  let pipeline = sharp(input, header.options)
++  for (const op of header.ops ?? []) {
++    if (op.name === 'rotate') pipeline = pipeline.rotate()
++    else if (op.name === 'toColourspace') pipeline = pipeline.toColourspace(op.space)
++    else if (op.name === 'resize') pipeline = pipeline.resize(op.options)
++    else if (op.name === 'raw') pipeline = pipeline.raw()
++    else if (op.name === 'jpeg') pipeline = op.options === undefined ? pipeline.jpeg() : pipeline.jpeg(op.options)
++    else if (op.name === 'webp') pipeline = op.options === undefined ? pipeline.webp() : pipeline.webp(op.options)
++    else throw new Error(`image sidecar: unknown raster operation ${String(op.name)}`)
++  }
++  if (header.terminal === 'metadata') return { metadata: jsonSafe(await pipeline.metadata()) }
++  if (header.terminal !== 'buffer') throw new Error(`image sidecar: unknown terminal ${String(header.terminal)}`)
++  if (header.resolveWithObject === true) {
++    const { data, info } = await pipeline.toBuffer({ resolveWithObject: true })
++    return { bytes: data, info }
++  }
++  return { bytes: await pipeline.toBuffer() }
++}
++
++/**
++ * Write one frame: big-endian JSON header length, JSON header, then optional bytes.
++ * @param {object} header - Reply header.
++ * @param {Buffer} [bytes] - Response payload.
++ * @returns {void}
++ */
++function reply(header, bytes) {
++  const body = Buffer.from(JSON.stringify(header), 'utf8')
++  const length = Buffer.allocUnsafe(HEADER_LENGTH_BYTES)
++  length.writeUInt32BE(body.byteLength, 0)
++  process.stdout.write(bytes === undefined ? Buffer.concat([length, body]) : Buffer.concat([length, body, bytes]))
++}
++
++let pending = Buffer.alloc(0)
++let tail = Promise.resolve()
++
++/**
++ * Respond to one parsed request without reordering Sharp work.
++ * @param {object} header - Request header.
++ * @param {Buffer} input - Request payload.
++ * @returns {Promise<void>} Resolves after the reply is written.
++ */
++function respond(header, input) {
++  return execute(header, input).then(result => {
++    reply({
++      id: header.id, ok: true, payload: result.bytes === undefined ? 0 : result.bytes.byteLength,
++      info: result.info, metadata: result.metadata,
++    }, result.bytes)
++  }, error => {
++    reply({ id: header.id, ok: false, error: { message: error instanceof Error ? error.message : String(error) } })
++  })
++}
++
++function pump() {
++  for (;;) {
++    if (pending.length < HEADER_LENGTH_BYTES) return
++    const headerLength = pending.readUInt32BE(0)
++    if (pending.length < HEADER_LENGTH_BYTES + headerLength) return
++    let header
++    try {
++      header = JSON.parse(pending.subarray(HEADER_LENGTH_BYTES, HEADER_LENGTH_BYTES + headerLength).toString('utf8'))
++    } catch {
++      process.exitCode = 1
++      return
++    }
++    const payloadLength = typeof header.payload === 'number' ? header.payload : 0
++    if (pending.length < HEADER_LENGTH_BYTES + headerLength + payloadLength) return
++    const start = HEADER_LENGTH_BYTES + headerLength
++    const input = Buffer.from(pending.subarray(start, start + payloadLength))
++    pending = Buffer.from(pending.subarray(start + payloadLength))
++    tail = tail.then(() => respond(header, input))
++  }
++}
++
++process.stdin.on('data', chunk => {
++  pending = Buffer.concat([pending, chunk])
++  pump()
++})
++
++// The Host owns this process: a closed stdin means the Host exited.
++process.stdin.on('end', () => { process.exit(0) })
 diff --git a/apps/desktop/scripts/tests/linux-build.test.mjs b/apps/desktop/scripts/tests/linux-build.test.mjs
 new file mode 100644
 index 00000000..e78e5a08
@@ -408,6 +540,69 @@ index a1afdb32..788f67aa 100644
    } catch (error) {
      throw new DesktopUploadUsageError('Cannot load target dotenv; check the target dotenv file and release settings.')
    }
+diff --git a/apps/desktop/src/host-process.ts b/apps/desktop/src/host-process.ts
+index 8e26fb8d..567936f9 100644
+--- a/apps/desktop/src/host-process.ts
++++ b/apps/desktop/src/host-process.ts
+@@ -5,6 +5,7 @@ import { join } from 'node:path'
+ import { z } from 'zod'
+ import type { PlatformSession } from '@deepseek-ai/dsh-deepseek-account'
+ import { desktopNodeEnvironment } from './node-environment.ts'
++import { imageSidecarEnvironment } from './image-sidecar.ts'
+ import { parsePluginOperationRecord, type PluginOperationRecord, type PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
+ 
+ interface ReadyEvent {
+@@ -219,7 +220,7 @@ export class DesktopHostProcess {
+       ...this.packageManager === undefined ? [] : [this.packageManager.pnpm, this.packageManager.nodeBin],
+     ], {
+       cwd: this.projectDir,
+-      env: desktopNodeEnvironment(this.node, undefined, this.environment),
++      env: { ...desktopNodeEnvironment(this.node, undefined, this.environment), ...imageSidecarEnvironment(process.resourcesPath) },
+       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+     })
+     this.child = child
+diff --git a/apps/desktop/src/image-sidecar.ts b/apps/desktop/src/image-sidecar.ts
+new file mode 100644
+index 00000000..458b5386
+--- /dev/null
++++ b/apps/desktop/src/image-sidecar.ts
+@@ -0,0 +1,36 @@
++/** Advertise the packaged plain-Node Sharp sidecar to the Linux Desktop Host. */
++
++import { existsSync } from 'node:fs'
++import { join } from 'node:path'
++
++/** Sidecar paths the Host reads to route raster work out of the Electron process. */
++export interface ImageSidecarEnvironment {
++  readonly DSH_IMAGE_SIDECAR_NODE: string
++  readonly DSH_IMAGE_SIDECAR_SCRIPT: string
++  readonly DSH_IMAGE_SIDECAR_MODULES: string
++}
++
++/**
++ * Resolve the sidecar bundled beside the application.
++ * Electron's GLib and the system libvips that Sharp links cannot share one process on Linux,
++ * so the Host runs Sharp in the bundled plain-Node child instead.
++ * @param resourcesPath - Packaged resources directory, or undefined outside Electron.
++ * @param platform - Desktop operating system.
++ * @param environment - Process environment; an explicit sidecar node path keeps a development override.
++ * @returns Sidecar variables, or an empty object when native Sharp stays in the Host.
++ */
++export function imageSidecarEnvironment(
++  resourcesPath: string | undefined = process.resourcesPath,
++  platform: NodeJS.Platform = process.platform,
++  environment: NodeJS.ProcessEnv = process.env,
++): Partial<ImageSidecarEnvironment> {
++  if (platform !== 'linux' || resourcesPath === undefined || resourcesPath === '') return {}
++  if (environment.DSH_IMAGE_SIDECAR_NODE !== undefined) return {}
++  const root = join(resourcesPath, 'image-sidecar')
++  const node = join(root, 'node')
++  const script = join(root, 'sharp-sidecar.cjs')
++  // Plain Node cannot read app.asar; the sidecar loads Sharp from the unpacked runtime closure.
++  const modules = join(resourcesPath, 'app.asar.unpacked', 'dsh', 'node_modules')
++  if (!existsSync(node) || !existsSync(script) || !existsSync(join(modules, 'sharp', 'package.json'))) return {}
++  return { DSH_IMAGE_SIDECAR_NODE: node, DSH_IMAGE_SIDECAR_SCRIPT: script, DSH_IMAGE_SIDECAR_MODULES: modules }
++}
 diff --git a/apps/desktop/src/linux-update.ts b/apps/desktop/src/linux-update.ts
 new file mode 100644
 index 00000000..2f4b59fc
@@ -717,6 +912,63 @@ index f9891ebb..48c4e05b 100644
 +    expect(() => desktopTargetBuildPaths('linux-arm64' as 'mac-x64')).toThrow(/unsupported target/u)
    })
  })
+diff --git a/apps/desktop/tests/image-sidecar.spec.ts b/apps/desktop/tests/image-sidecar.spec.ts
+new file mode 100644
+index 00000000..2a5e4ca0
+--- /dev/null
++++ b/apps/desktop/tests/image-sidecar.spec.ts
+@@ -0,0 +1,51 @@
++import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
++import { tmpdir } from 'node:os'
++import { join } from 'node:path'
++import { afterEach, describe, expect, it } from 'vitest'
++import { imageSidecarEnvironment } from '../src/image-sidecar.ts'
++
++const roots: string[] = []
++
++function fixture(): string {
++  const root = mkdtempSync(join(tmpdir(), 'dsh-image-sidecar-'))
++  roots.push(root)
++  mkdirSync(join(root, 'image-sidecar'), { recursive: true })
++  writeFileSync(join(root, 'image-sidecar', 'node'), '')
++  writeFileSync(join(root, 'image-sidecar', 'sharp-sidecar.cjs'), '')
++  const sharp = join(root, 'app.asar.unpacked', 'dsh', 'node_modules', 'sharp')
++  mkdirSync(sharp, { recursive: true })
++  writeFileSync(join(sharp, 'package.json'), '{}')
++  return root
++}
++
++afterEach(() => {
++  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
++})
++
++describe('image sidecar environment', () => {
++  it('advertises the bundled plain-Node sidecar on Linux', () => {
++    const root = fixture()
++    expect(imageSidecarEnvironment(root, 'linux', {})).toEqual({
++      DSH_IMAGE_SIDECAR_NODE: join(root, 'image-sidecar', 'node'),
++      DSH_IMAGE_SIDECAR_SCRIPT: join(root, 'image-sidecar', 'sharp-sidecar.cjs'),
++      DSH_IMAGE_SIDECAR_MODULES: join(root, 'app.asar.unpacked', 'dsh', 'node_modules'),
++    })
++  })
++
++  it('keeps native Sharp on other platforms and outside Electron', () => {
++    const root = fixture()
++    expect(imageSidecarEnvironment(root, 'darwin', {})).toEqual({})
++    expect(imageSidecarEnvironment(undefined, 'linux', {})).toEqual({})
++  })
++
++  it('keeps native Sharp when the packaged sidecar is incomplete', () => {
++    const root = fixture()
++    rmSync(join(root, 'image-sidecar', 'node'))
++    expect(imageSidecarEnvironment(root, 'linux', {})).toEqual({})
++  })
++
++  it('does not override an explicit development sidecar path', () => {
++    const root = fixture()
++    expect(imageSidecarEnvironment(root, 'linux', { DSH_IMAGE_SIDECAR_NODE: '/usr/bin/node' })).toEqual({})
++  })
++})
 diff --git a/apps/desktop/tests/linux-update.spec.ts b/apps/desktop/tests/linux-update.spec.ts
 new file mode 100644
 index 00000000..488a8ac4
@@ -888,10 +1140,10 @@ index b65f825b..f6b3ddd9 100644
      await f.coordinator.check()
 diff --git a/build-linux-amd64-deb.sh b/build-linux-amd64-deb.sh
 new file mode 100755
-index 00000000..3f985068
+index 00000000..8d817a11
 --- /dev/null
 +++ b/build-linux-amd64-deb.sh
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,133 @@
 +#!/usr/bin/env bash
 +# Build a public GitHub Release OTA package on Ubuntu 24.04 amd64.
 +set -euo pipefail
@@ -951,6 +1203,27 @@ index 00000000..3f985068
 +"${package_manager[@]}" --dir apps/desktop run prepare:runtime
 +"${package_manager[@]}" --dir apps/desktop run prepare:packages
 +"${package_manager[@]}" --dir apps/desktop run prepare:dsh
++# Bundle the plain-Node raster sidecar beside the application resources.
++sidecar_root="$build_root/image-sidecar"
++node_version=24.21.0
++node_archive="$build_root/downloads/node-v$node_version-linux-x64.tar.xz"
++mkdir -p -- "$sidecar_root" "$build_root/downloads"
++if [[ ! -x "$sidecar_root/node" ]]; then
++  if [[ ! -f "$node_archive" ]]; then
++    curl -fsSL --retry 3 -o "$node_archive" "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz"
++  fi
++  sidecar_extract=$(mktemp -d)
++  tar -xJf "$node_archive" -C "$sidecar_extract"
++  cp -- "$sidecar_extract/node-v$node_version-linux-x64/bin/node" "$sidecar_root/node"
++  chmod +x "$sidecar_root/node"
++  rm -rf -- "$sidecar_extract"
++fi
++cp -- apps/desktop/scripts/sharp-sidecar.cjs "$sidecar_root/sharp-sidecar.cjs"
++sidecar_node=$("$sidecar_root/node" -p 'process.version')
++if [[ "$sidecar_node" != "v$node_version" ]]; then
++  echo "Linux package: image sidecar Node $node_version is required; found $sidecar_node." >&2
++  exit 1
++fi
 +# The output directory belongs only to this Linux build; stale packages must never reach a release.
 +rm -rf -- "$PWD/dist/linux-ota"
 +"${package_manager[@]}" --dir apps/desktop exec electron-builder --linux deb --x64 --publish never --config scripts/linux-electron-builder.mjs
@@ -962,6 +1235,25 @@ index 00000000..3f985068
 +await smokePreparedRuntime(join(application, 'resources/app.asar/dsh'), join(application, 'deepseek-harness'),
 +  join(application, 'resources/runtime'), readDesktopRuntime(resolve('apps/desktop/.desktop-build/targets/linux-x64/dsh')))
 +JS
++sidecar_env_root="$PWD/dist/linux-ota/linux-unpacked/resources"
++cat > "$build_root/sidecar-e2e.cjs" <<'JS'
++const base = process.env.SIDECAR_APP + '/app.asar/dsh/node_modules/@deepseek-ai/dsh-attachment-local/lib/index.js'
++const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAGUlEQVR4nGOUqzjBQApgIkn1qIZRDUNKAwBgxgF+DAqMFgAAAABJRU5ErkJggg==', 'base64')
++;(async () => {
++  const { normalizeImage } = await import('file://' + base)
++  const detected = { mediaType: 'image/png', width: 16, height: 16, animated: false, carriesMetadata: true, depth: 'uchar', space: 'srgb', hasAlpha: false }
++  const normalized = await normalizeImage(png, detected, { maxPixels: 64, maxDimension: 64, maxBytes: 100000 })
++  if (normalized.data.byteLength === 0) throw new Error('sidecar produced no bytes')
++  console.log('image sidecar: packaged normalization passed', normalized.mediaType, normalized.width, normalized.height)
++  process.exit(0)
++})().catch(error => { console.error('image sidecar:', error.message); process.exit(1) })
++JS
++SIDECAR_APP="$sidecar_env_root" ELECTRON_RUN_AS_NODE=1 G_DEBUG=fatal-criticals \
++  DSH_IMAGE_SIDECAR_NODE="$sidecar_env_root/image-sidecar/node" \
++  DSH_IMAGE_SIDECAR_SCRIPT="$sidecar_env_root/image-sidecar/sharp-sidecar.cjs" \
++  DSH_IMAGE_SIDECAR_MODULES="$sidecar_env_root/app.asar.unpacked/dsh/node_modules" \
++  "$PWD/dist/linux-ota/linux-unpacked/deepseek-harness" "$build_root/sidecar-e2e.cjs"
++rm -f -- "$build_root/sidecar-e2e.cjs"
 +cp -- dist/linux-ota/linux-unpacked/resources/app-update.yml dist/linux-ota/app-update.yml
 +node --input-type=module <<'JS'
 +import { createHash } from 'node:crypto'
@@ -985,6 +1277,534 @@ index 00000000..3f985068
 +console.log(`Verified ${file}, latest-linux.yml, and packaged app-update.yml in ${output}`)
 +JS
 +echo 'Linux build finished. Upload the DEB and latest-linux.yml together to a public, non-prerelease distribution GitHub Release.'
+diff --git a/packages/attachment/attachment-local/src/encoding.ts b/packages/attachment/attachment-local/src/encoding.ts
+index 1b16aafb..f505e75e 100644
+--- a/packages/attachment/attachment-local/src/encoding.ts
++++ b/packages/attachment/attachment-local/src/encoding.ts
+@@ -1,6 +1,6 @@
+ /** Shared quality ladder and lazy candidate execution for normalization and request-image encoders. */
+ 
+-import type { Sharp } from 'sharp'
++import type { RasterPipeline } from './sharp.ts'
+ 
+ /** Shared ladder for both encoders: spaced so each step buys a real size reduction. */
+ export const IMAGE_ENCODING_QUALITIES = [85, 75, 60] as const
+@@ -15,7 +15,7 @@ export interface EncodedImage {
+   height: number
+ }
+ 
+-async function encode(pipeline: Sharp, mediaType: EncodedImage['mediaType'], quality: number): Promise<EncodedImage> {
++async function encode(pipeline: RasterPipeline, mediaType: EncodedImage['mediaType'], quality: number): Promise<EncodedImage> {
+   const encoded = mediaType === 'image/webp'
+     ? pipeline.webp({ quality, effort: WEBP_ENCODING_EFFORT })
+     : pipeline.jpeg({ quality })
+@@ -30,7 +30,7 @@ async function encode(pipeline: Sharp, mediaType: EncodedImage['mediaType'], qua
+  * @param hasAlpha - decoded source alpha fact selecting the codec.
+  * @returns encoders ordered from highest to lowest ladder quality.
+  */
+-export function encodingLadder(prepared: Sharp, hasAlpha: boolean): Array<() => Promise<EncodedImage>> {
++export function encodingLadder(prepared: RasterPipeline, hasAlpha: boolean): Array<() => Promise<EncodedImage>> {
+   const mediaType = hasAlpha ? 'image/webp' : 'image/jpeg'
+   return IMAGE_ENCODING_QUALITIES.map(quality => (
+     () => encode(prepared.clone(), mediaType, quality)
+diff --git a/packages/attachment/attachment-local/src/image-sidecar.ts b/packages/attachment/attachment-local/src/image-sidecar.ts
+new file mode 100644
+index 00000000..6d843a63
+--- /dev/null
++++ b/packages/attachment/attachment-local/src/image-sidecar.ts
+@@ -0,0 +1,281 @@
++/** Linux desktop Host raster sidecar: Sharp runs in a plain Node process without Electron's GLib. */
++
++import { spawn, type ChildProcess } from 'node:child_process'
++import type { JpegOptions, Metadata, OutputInfo, ResizeOptions, WebpOptions } from 'sharp'
++import type { RasterFactory, RasterOptions, RasterPipeline } from './sharp.ts'
++
++/** One recorded pipeline mutation, replayed inside the sidecar. */
++type RasterOp =
++  | { readonly name: 'rotate' }
++  | { readonly name: 'toColourspace'; readonly space: string }
++  | { readonly name: 'resize'; readonly options: ResizeOptions }
++  | { readonly name: 'raw' }
++  | { readonly name: 'jpeg'; readonly options: JpegOptions | undefined }
++  | { readonly name: 'webp'; readonly options: WebpOptions | undefined }
++
++/** One sidecar render or metadata request. */
++interface RasterRequest {
++  readonly input: Uint8Array
++  readonly options: RasterOptions
++  readonly ops: readonly RasterOp[]
++  readonly terminal: 'metadata' | 'buffer'
++  readonly resolveWithObject: boolean
++}
++
++/** Request frame header; the JSON body makes the protocol independent of V8 serialization versions. */
++interface RequestHeader {
++  readonly id: number
++  readonly payload: number
++  readonly terminal: 'metadata' | 'buffer'
++  readonly resolveWithObject: boolean
++  readonly options: RasterOptions
++  readonly ops: readonly RasterOp[]
++}
++
++/** Reply frame header; `payload` counts the bytes that follow the JSON header. */
++interface ReplyHeader {
++  readonly id: number
++  readonly ok: boolean
++  readonly payload: number
++  readonly info?: unknown
++  readonly metadata?: unknown
++  readonly error?: { readonly message: string } | undefined
++}
++
++/** One correlated reply with its raw bytes. */
++interface SidecarReply {
++  readonly header: ReplyHeader
++  readonly payload: Buffer
++}
++
++/** Request deadline; a hung sidecar must fail the attachment operation, not the Host. */
++const REQUEST_TIMEOUT_MS = 120_000
++/** Unsigned big-endian header length before each JSON frame. */
++const HEADER_LENGTH_BYTES = 4
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null
++}
++
++function replyHeaderOf(value: unknown): ReplyHeader | undefined {
++  if (!isRecord(value) || typeof value.id !== 'number' || typeof value.ok !== 'boolean') return undefined
++  const error = isRecord(value.error) && typeof value.error.message === 'string' ? { message: value.error.message } : undefined
++  return {
++    id: value.id,
++    ok: value.ok,
++    payload: typeof value.payload === 'number' ? value.payload : 0,
++    info: value.info,
++    metadata: value.metadata,
++    error,
++  }
++}
++
++function encodeFrame(header: object, payload?: Uint8Array): Buffer {
++  const body = Buffer.from(JSON.stringify(header), 'utf8')
++  const length = Buffer.allocUnsafe(HEADER_LENGTH_BYTES)
++  length.writeUInt32BE(body.byteLength, 0)
++  return payload === undefined ? Buffer.concat([length, body]) : Buffer.concat([length, body, payload])
++}
++
++/** One plain-Node child that owns every Sharp call made for this Host. */
++class ImageSidecarClient {
++  private child: ChildProcess | undefined
++  private nextId = 1
++  private diagnostic = ''
++  private incoming: Buffer | undefined
++  private readonly pending = new Map<number, {
++    readonly resolve: (reply: SidecarReply) => void
++    readonly reject: (error: Error) => void
++    readonly timer: NodeJS.Timeout
++  }>()
++
++  constructor(
++    private readonly node: string,
++    private readonly script: string,
++    private readonly modules: string,
++  ) {}
++
++  /**
++   * Send one request and resolve with its correlated reply.
++   * @param request - Input bytes, decode options, recorded operations, and terminal operation.
++   * @returns Reply header and raw bytes.
++   */
++  request(request: RasterRequest): Promise<SidecarReply> {
++    const child = this.ensureChild()
++    const id = this.nextId++
++    const header: RequestHeader = {
++      id,
++      payload: request.input.byteLength,
++      terminal: request.terminal,
++      resolveWithObject: request.resolveWithObject,
++      options: request.options,
++      ops: request.ops,
++    }
++    return new Promise<SidecarReply>((resolve, reject) => {
++      const timer = setTimeout(() => {
++        this.pending.delete(id)
++        reject(new Error('image sidecar request timed out'))
++      }, REQUEST_TIMEOUT_MS)
++      this.pending.set(id, { resolve, reject, timer })
++      child.stdin?.write(encodeFrame(header, request.input))
++    })
++  }
++
++  /** Stop the child and reject its outstanding work; later requests spawn a fresh child. */
++  close(): void {
++    const child = this.child
++    this.child = undefined
++    child?.kill()
++    this.rejectPending(new Error('image sidecar closed'))
++  }
++
++  private ensureChild(): ChildProcess {
++    if (this.child !== undefined && this.child.exitCode === null && this.child.signalCode === null) return this.child
++    const child = spawn(this.node, [this.script], {
++      env: { ...process.env, DSH_IMAGE_SIDECAR_MODULES: this.modules },
++      stdio: ['pipe', 'pipe', 'pipe'],
++    })
++    child.stdout?.on('data', (chunk: Buffer) => { this.onData(chunk) })
++    child.stderr?.setEncoding('utf8')
++    child.stderr?.on('data', (chunk: string) => { this.diagnostic = (this.diagnostic + chunk).slice(-4096) })
++    child.on('exit', (code, signal) => { this.onExit(code, signal) })
++    child.on('error', (error: Error) => { this.diagnostic = `${this.diagnostic}${error.message}\n` })
++    this.child = child
++    return child
++  }
++
++  private onData(chunk: Buffer): void {
++    this.incoming = this.incoming === undefined ? chunk : Buffer.concat([this.incoming, chunk])
++    for (;;) {
++      const frame: Buffer | undefined = this.incoming
++      if (frame === undefined || frame.byteLength < HEADER_LENGTH_BYTES) return
++      const headerLength = frame.readUInt32BE(0)
++      if (frame.byteLength < HEADER_LENGTH_BYTES + headerLength) return
++      let header: ReplyHeader | undefined
++      try {
++        header = replyHeaderOf(JSON.parse(frame.subarray(HEADER_LENGTH_BYTES, HEADER_LENGTH_BYTES + headerLength).toString('utf8')))
++      } catch { header = undefined }
++      if (header === undefined) {
++        this.incoming = undefined
++        this.rejectPending(new Error('image sidecar returned an invalid frame'))
++        return
++      }
++      const total = HEADER_LENGTH_BYTES + headerLength + header.payload
++      if (frame.byteLength < total) return
++      const payload = Buffer.from(frame.subarray(HEADER_LENGTH_BYTES + headerLength, total))
++      const rest: Buffer = frame.subarray(total)
++      this.incoming = rest.byteLength === 0 ? undefined : Buffer.from(rest)
++      this.onReply(header, payload)
++    }
++  }
++
++  private onReply(header: ReplyHeader, payload: Buffer): void {
++    const entry = this.pending.get(header.id)
++    if (entry === undefined) return
++    clearTimeout(entry.timer)
++    this.pending.delete(header.id)
++    if (header.error !== undefined) { entry.reject(new Error(header.error.message)); return }
++    entry.resolve({ header, payload })
++  }
++
++  private onExit(code: number | null, signal: NodeJS.Signals | null): void {
++    this.child = undefined
++    this.incoming = undefined
++    const detail = this.diagnostic.trim()
++    this.rejectPending(new Error(`image sidecar exited (${signal ?? String(code ?? 'unknown')})${detail === '' ? '' : `: ${detail}`}`))
++  }
++
++  private rejectPending(error: Error): void {
++    for (const entry of this.pending.values()) {
++      clearTimeout(entry.timer)
++      entry.reject(error)
++    }
++    this.pending.clear()
++  }
++}
++
++/** Recorded pipeline that replays its operations in the sidecar on a terminal call. */
++class SidecarPipeline implements RasterPipeline {
++  constructor(
++    private readonly client: ImageSidecarClient,
++    private readonly input: Uint8Array,
++    private readonly options: RasterOptions,
++    private readonly ops: readonly RasterOp[],
++  ) {}
++
++  rotate(): RasterPipeline {
++    return new SidecarPipeline(this.client, this.input, this.options, [...this.ops, { name: 'rotate' }])
++  }
++
++  toColourspace(space: 'srgb'): RasterPipeline {
++    return new SidecarPipeline(this.client, this.input, this.options, [...this.ops, { name: 'toColourspace', space }])
++  }
++
++  resize(options: ResizeOptions): RasterPipeline {
++    return new SidecarPipeline(this.client, this.input, this.options, [...this.ops, { name: 'resize', options }])
++  }
++
++  raw(): RasterPipeline {
++    return new SidecarPipeline(this.client, this.input, this.options, [...this.ops, { name: 'raw' }])
++  }
++
++  clone(): RasterPipeline {
++    return new SidecarPipeline(this.client, this.input, this.options, [...this.ops])
++  }
++
++  jpeg(options?: JpegOptions): RasterPipeline {
++    return new SidecarPipeline(this.client, this.input, this.options, [...this.ops, { name: 'jpeg', options }])
++  }
++
++  webp(options?: WebpOptions): RasterPipeline {
++    return new SidecarPipeline(this.client, this.input, this.options, [...this.ops, { name: 'webp', options }])
++  }
++
++  async metadata(): Promise<Metadata> {
++    const reply = await this.render('metadata')
++    return reply.header.metadata as Metadata
++  }
++
++  toBuffer(): Promise<Buffer>
++  toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer; info: OutputInfo }>
++  async toBuffer(options?: { resolveWithObject?: boolean }): Promise<Buffer | { data: Buffer; info: OutputInfo }> {
++    const reply = await this.render('buffer', options?.resolveWithObject === true)
++    if (options?.resolveWithObject !== true) return reply.payload
++    if (reply.header.info === undefined) throw new Error('image sidecar returned no output info')
++    return { data: reply.payload, info: reply.header.info as OutputInfo }
++  }
++
++  private render(terminal: 'metadata' | 'buffer', resolveWithObject = false): Promise<SidecarReply> {
++    return this.client.request({
++      input: this.input, options: this.options, ops: this.ops, terminal, resolveWithObject,
++    })
++  }
++}
++
++const clients = new Map<string, ImageSidecarClient>()
++
++/**
++ * Build a sidecar-backed factory when the Desktop Host advertises one.
++ * @param env - Host environment; absent sidecar variables keep native Sharp.
++ * @returns Sidecar raster factory, or undefined for the native backend.
++ */
++export function createImageSidecarFactory(env: NodeJS.ProcessEnv = process.env): RasterFactory | undefined {
++  const node = env.DSH_IMAGE_SIDECAR_NODE
++  const script = env.DSH_IMAGE_SIDECAR_SCRIPT
++  const modules = env.DSH_IMAGE_SIDECAR_MODULES
++  if (node === undefined || script === undefined || modules === undefined) return undefined
++  const key = `${node}\0${script}\0${modules}`
++  let client = clients.get(key)
++  if (client === undefined) {
++    client = new ImageSidecarClient(node, script, modules)
++    clients.set(key, client)
++  }
++  const owner = client
++  return (data, options) => new SidecarPipeline(owner, data, options, [])
++}
++
++/** Stop every sidecar child this process started; used by tests and process teardown. */
++export function disposeImageSidecars(): void {
++  for (const client of clients.values()) client.close()
++  clients.clear()
++}
+diff --git a/packages/attachment/attachment-local/src/image.ts b/packages/attachment/attachment-local/src/image.ts
+index 402f0768..10f69621 100644
+--- a/packages/attachment/attachment-local/src/image.ts
++++ b/packages/attachment/attachment-local/src/image.ts
+@@ -1,9 +1,9 @@
+ /** Raster inspection: full decode at admission, header-only probe on verified reads. */
+ 
+-import type { Sharp } from 'sharp'
+ import { AttachmentError } from '@deepseek-ai/dsh-attachment'
+ import type { ImageMediaType } from '@deepseek-ai/dsh-attachment'
+ import { requireSharp } from './sharp.ts'
++import type { RasterPipeline } from './sharp.ts'
+ 
+ /** Decoded metadata from a supported image. */
+ export interface DetectedImage {
+@@ -49,7 +49,7 @@ const MEDIA_TYPES: Readonly<Record<string, ImageMediaType>> = {
+   gif: 'image/gif',
+ }
+ 
+-function carriesRetainedMetadata(metadata: Awaited<ReturnType<Sharp['metadata']>>): boolean {
++function carriesRetainedMetadata(metadata: Awaited<ReturnType<RasterPipeline['metadata']>>): boolean {
+   return metadata.exif !== undefined
+     || metadata.xmp !== undefined
+     || metadata.iptc !== undefined
+@@ -60,7 +60,7 @@ function carriesRetainedMetadata(metadata: Awaited<ReturnType<Sharp['metadata']>
+     || metadata.orientation !== undefined
+ }
+ 
+-async function imageMetadata(image: Sharp): Promise<DetectedImage> {
++async function imageMetadata(image: RasterPipeline): Promise<DetectedImage> {
+   const metadata = await image.metadata()
+   const mediaType = MEDIA_TYPES[metadata.format as string]
+   if (mediaType === undefined) {
+diff --git a/packages/attachment/attachment-local/src/normalization.ts b/packages/attachment/attachment-local/src/normalization.ts
+index 2d3557b1..0e8df514 100644
+--- a/packages/attachment/attachment-local/src/normalization.ts
++++ b/packages/attachment/attachment-local/src/normalization.ts
+@@ -1,12 +1,12 @@
+ /** Deterministic provider-independent image normalization. */
+ 
+-import type { Sharp } from 'sharp'
+ import { AttachmentError, requestImageDimensions } from '@deepseek-ai/dsh-attachment'
+ import type { ImageMediaType } from '@deepseek-ai/dsh-attachment'
+ import { encodeFirstWithinLimit, encodingLadder, isExhaustedEncoding } from './encoding.ts'
+ import { detectImage, encodedAlphaIsCompatible } from './image.ts'
+ import type { DetectedImage } from './image.ts'
+ import { requireSharp } from './sharp.ts'
++import type { RasterFactory, RasterPipeline } from './sharp.ts'
+ 
+ /** Deployment-resolved policy for the persisted normalized attachment. */
+ export interface NormalizationPolicy {
+@@ -72,11 +72,11 @@ async function verifyNormalizedImage(
+ 
+ /** Build one fixed-size, oriented, metadata-free sRGB pipeline from submitted bytes. */
+ function preparedPipeline(
+-  sharp: ReturnType<typeof requireSharp>,
++  sharp: RasterFactory,
+   data: Uint8Array,
+   width: number,
+   height: number,
+-): Sharp {
++): RasterPipeline {
+   return sharp(data, { failOn: 'error', limitInputPixels: false })
+     .rotate()
+     .toColourspace('srgb')
+diff --git a/packages/attachment/attachment-local/src/request-image.ts b/packages/attachment/attachment-local/src/request-image.ts
+index 74d4934b..bde4d506 100644
+--- a/packages/attachment/attachment-local/src/request-image.ts
++++ b/packages/attachment/attachment-local/src/request-image.ts
+@@ -3,7 +3,6 @@
+ import { createHash, randomUUID } from 'node:crypto'
+ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+ import { dirname, join } from 'node:path'
+-import type { Sharp } from 'sharp'
+ import { AttachmentError, ImageVariantId } from '@deepseek-ai/dsh-attachment'
+ import type {
+   ImageMediaType,
+@@ -21,6 +20,7 @@ import {
+ } from './encoding.ts'
+ import { detectImage, encodedAlphaIsCompatible, probeImage } from './image.ts'
+ import { requireSharp } from './sharp.ts'
++import type { RasterPipeline } from './sharp.ts'
+ 
+ /** Transform version included in every cache and upload-index identity. */
+ export const REQUEST_IMAGE_TRANSFORM_VERSION = 'request-image-v6'
+@@ -84,13 +84,13 @@ export function requestImageVariantId(
+ }
+ 
+ /** Resize by the source long edge only, so the encoder derives the short edge as the route predicts. */
+-function pipeline(attachment: StoredImageAttachment, target: ImageRequestTarget): Sharp {
++function pipeline(attachment: StoredImageAttachment, target: ImageRequestTarget): RasterPipeline {
+   const byWidth = attachment.ref.width >= attachment.ref.height
+   return sourcePipeline(attachment)
+     .resize({ ...byWidth ? { width: target.width } : { height: target.height }, withoutEnlargement: true })
+ }
+ 
+-function sourcePipeline(attachment: StoredImageAttachment): Sharp {
++function sourcePipeline(attachment: StoredImageAttachment): RasterPipeline {
+   const sharp = requireSharp()
+   return sharp(attachment.data, { failOn: 'error', limitInputPixels: false }).toColourspace('srgb')
+ }
+diff --git a/packages/attachment/attachment-local/src/sharp.ts b/packages/attachment/attachment-local/src/sharp.ts
+index 798b21ae..f6c86a2c 100644
+--- a/packages/attachment/attachment-local/src/sharp.ts
++++ b/packages/attachment/attachment-local/src/sharp.ts
+@@ -1,7 +1,44 @@
+-/** Process-realm lazy access to Sharp's CommonJS-compatible entry. */
++/** Process-realm raster backend: native Sharp, or the Linux desktop Host sidecar. */
+ 
+ import type sharp from 'sharp'
++import type { JpegOptions, Metadata, OutputInfo, ResizeOptions, WebpOptions } from 'sharp'
+ import { createLazyRequire } from '@deepseek-ai/dsh-lazy-require'
++import { createImageSidecarFactory } from './image-sidecar.ts'
++
++/** Raster operations this package drives; native Sharp and the sidecar both satisfy them. */
++export interface RasterPipeline {
++  rotate(): RasterPipeline
++  toColourspace(space: 'srgb'): RasterPipeline
++  resize(options: ResizeOptions): RasterPipeline
++  raw(): RasterPipeline
++  clone(): RasterPipeline
++  jpeg(options?: JpegOptions): RasterPipeline
++  webp(options?: WebpOptions): RasterPipeline
++  metadata(): Promise<Metadata>
++  toBuffer(): Promise<Buffer>
++  toBuffer(options: { resolveWithObject: true }): Promise<{ data: Buffer; info: OutputInfo }>
++}
++
++/** Decode options this package passes for untrusted attachment bytes. */
++export interface RasterOptions {
++  readonly failOn: 'error'
++  readonly limitInputPixels: false
++}
++
++/** Create one raster pipeline from complete encoded bytes. */
++export type RasterFactory = (data: Uint8Array, options: RasterOptions) => RasterPipeline
+ 
+ /** Load Sharp on the first raster operation and retain its callable export. */
+-export const requireSharp = createLazyRequire<typeof sharp>('sharp', import.meta.url)
++const nativeSharp = createLazyRequire<typeof sharp>('sharp', import.meta.url)
++
++/**
++ * Load the raster backend for this process.
++ * The Desktop Host advertises a plain-Node sidecar because Electron's GLib and the
++ * system libvips that Sharp links cannot share one process on Linux.
++ * @returns Callable raster factory backed by native Sharp or the advertised sidecar.
++ */
++export function requireSharp(): RasterFactory {
++  const sidecar = createImageSidecarFactory()
++  if (sidecar !== undefined) return sidecar
++  return (data, options) => nativeSharp()(data, options)
++}
+diff --git a/packages/attachment/attachment-local/tests/image-sidecar.spec.ts b/packages/attachment/attachment-local/tests/image-sidecar.spec.ts
+new file mode 100644
+index 00000000..b91ceba9
+--- /dev/null
++++ b/packages/attachment/attachment-local/tests/image-sidecar.spec.ts
+@@ -0,0 +1,53 @@
++import { createRequire } from 'node:module'
++import type sharpFunction from 'sharp'
++import { join } from 'node:path'
++import { afterEach, describe, expect, it } from 'vitest'
++import { detectImage } from '../src/image.ts'
++import { normalizeImage } from '../src/normalization.ts'
++import { disposeImageSidecars } from '../src/image-sidecar.ts'
++
++const require = createRequire(import.meta.url)
++const sharp = require('sharp') as typeof sharpFunction
++const modules = join(require.resolve('sharp'), '..', '..', '..')
++const script = join(import.meta.dirname, '../../../../apps/desktop/scripts/sharp-sidecar.cjs')
++
++function useSidecar(): void {
++  process.env.DSH_IMAGE_SIDECAR_NODE = process.execPath
++  process.env.DSH_IMAGE_SIDECAR_SCRIPT = script
++  process.env.DSH_IMAGE_SIDECAR_MODULES = modules
++}
++
++afterEach(() => {
++  delete process.env.DSH_IMAGE_SIDECAR_NODE
++  delete process.env.DSH_IMAGE_SIDECAR_SCRIPT
++  delete process.env.DSH_IMAGE_SIDECAR_MODULES
++  disposeImageSidecars()
++})
++
++describe('plain-Node image sidecar', () => {
++  it('detects and normalizes through a separate Node process', async () => {
++    useSidecar()
++    const source = await sharp({ create: { width: 8, height: 6, channels: 4, background: { r: 20, g: 140, b: 220, alpha: 1 } } })
++      .withMetadata({ orientation: 6 }).png().toBuffer()
++    const detected = await detectImage(source)
++    expect(detected.mediaType).toBe('image/png')
++    expect(detected.width).toBe(6)
++    expect(detected.height).toBe(8)
++
++    const normalized = await normalizeImage(source, detected, { maxPixels: 12, maxDimension: 40, maxBytes: 100_000 })
++    expect(['image/jpeg', 'image/webp']).toContain(normalized.mediaType)
++    expect(normalized.width).toBeLessThanOrEqual(6)
++    expect(normalized.height).toBeLessThanOrEqual(8)
++    const output = await sharp(Buffer.from(normalized.data)).metadata()
++    expect(output.width).toBe(normalized.width)
++    expect(output.height).toBe(normalized.height)
++  })
++
++  it('rejects the request when the worker cannot start', async () => {
++    process.env.DSH_IMAGE_SIDECAR_NODE = process.execPath
++    process.env.DSH_IMAGE_SIDECAR_SCRIPT = join(import.meta.dirname, 'missing-sidecar.cjs')
++    process.env.DSH_IMAGE_SIDECAR_MODULES = modules
++    const source = await sharp({ create: { width: 2, height: 2, channels: 3, background: '#336699' } }).png().toBuffer()
++    await expect(detectImage(source)).rejects.toThrow(/Unsupported or malformed/u)
++  })
++})
 diff --git a/packages/document/office-kit/src/locate.ts b/packages/document/office-kit/src/locate.ts
 index 827ecfe4..66788331 100644
 --- a/packages/document/office-kit/src/locate.ts
