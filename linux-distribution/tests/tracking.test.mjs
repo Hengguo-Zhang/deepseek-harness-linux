@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { selectCandidate, publicationDecision, assertLatestAdvance, publishedLine } from '../tracking.mjs';
+import { selectCandidate, publicationDecision, assertLatestAdvance, publishedLine, releaseVersion } from '../tracking.mjs';
 
 const sha = 'a'.repeat(40);
 const tag = (name) => ({ name, commit: { sha } });
@@ -30,7 +30,23 @@ test('scheduled tracking stays on the released line until a manual tag adopts an
 test('the published line comes from the live Linux release tag', () => {
   assert.equal(publishedLine(null), '');
   assert.equal(publishedLine({ tag_name: 'linux-v0.2.1-rc.3' }), '0.2.1');
+  // A distribution revision keeps scheduled tracking on the same upstream line.
+  assert.equal(publishedLine({ tag_name: 'linux-v0.2.2-rc.5.1' }), '0.2.2');
   assert.throws(() => publishedLine({ tag_name: 'other-product-v1' }), /dedicated distribution/);
+});
+
+test('a distribution revision suffixes only an official prerelease', () => {
+  assert.equal(releaseVersion('0.2.2-rc.5'), '0.2.2-rc.5');
+  assert.equal(releaseVersion('0.2.2-rc.5', '1'), '0.2.2-rc.5.1');
+  assert.equal(releaseVersion('0.2.2-rc.5', '12'), '0.2.2-rc.5.12');
+  assert.throws(() => releaseVersion('0.2.2', '1'), /official prerelease/);
+  assert.throws(() => releaseVersion('0.2.2-rc.5', '0'), /positive integer/);
+  assert.throws(() => releaseVersion('0.2.2-rc.5', '01'), /positive integer/);
+});
+
+test('a distribution revision advances the live feed without regressing it', () => {
+  assert.doesNotThrow(() => assertLatestAdvance('0.2.2-rc.5.1', { tag_name: 'linux-v0.2.2-rc.5' }));
+  assert.throws(() => assertLatestAdvance('0.2.2-rc.5', { tag_name: 'linux-v0.2.2-rc.5.1' }), /regress or repeat/);
 });
 
 test('manual request must name an actual semantic upstream tag', () => {

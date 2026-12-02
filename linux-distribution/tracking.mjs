@@ -11,6 +11,22 @@ export function parseVersion(tag) {
   return { version: `${match[1]}.${match[2]}.${match[3]}${match[4] ? `-${match[4]}` : ''}`, base: `${match[1]}.${match[2]}.${match[3]}`, numbers: match.slice(1, 4).map(BigInt), prerelease: match[4]?.split('.') ?? [] };
 }
 
+/**
+ * Suffix one official prerelease with a distribution revision, e.g. 0.2.2-rc.5.1.
+ * Stable versions must advance upstream because a four-number release is not a semantic version.
+ * @param upstreamVersion - Official semantic version.
+ * @param revision - Positive integer revision, or an empty string for none.
+ * @returns Release version carried by the DEB, updater feed, and release tag.
+ */
+export function releaseVersion(upstreamVersion, revision = '') {
+  if (revision === '') return upstreamVersion;
+  if (!/^[1-9][0-9]*$/.test(revision)) throw new Error('Distribution revision must be a positive integer');
+  const parsed = parseVersion(upstreamVersion);
+  if (!parsed) throw new Error('Distribution revision requires a semantic upstream version');
+  if (!parsed.prerelease.length) throw new Error('Distribution revision requires an official prerelease version');
+  return `${upstreamVersion}.${revision}`;
+}
+
 /** Compare parsed semantic versions, including numeric RC components. */
 export function compareVersions(a, b) {
   for (let i = 0; i < 3; i++) {
@@ -116,12 +132,21 @@ async function main() {
     // An explicit manual tag adopts a new version line; scheduled tracking never crosses it.
     line: requestedTag ? '' : publishedLine(latest),
   });
-  const existing = await github(`/repos/${repository}/releases/tags/${encodeURIComponent(candidate.releaseTag)}`, { allow404: true });
+  const revision = process.env.DSH_DISTRIBUTION_REVISION || '';
+  const version = releaseVersion(candidate.version, revision);
+  const build = {
+    ...candidate,
+    upstreamVersion: candidate.version,
+    distributionRevision: revision === '' ? 0 : Number(revision),
+    version,
+    releaseTag: `linux-v${version}`,
+  };
+  const existing = await github(`/repos/${repository}/releases/tags/${encodeURIComponent(build.releaseTag)}`, { allow404: true });
   const decision = publicationDecision(existing);
-  if (decision === 'build') assertLatestAdvance(candidate.version, latest);
-  const plan = { ...candidate, repository, upstream, distributionCommit: process.env.GITHUB_SHA, decision };
+  if (decision === 'build') assertLatestAdvance(build.version, latest);
+  const plan = { ...build, repository, upstream, distributionCommit: process.env.GITHUB_SHA, decision };
   await writeFile('linux-plan.json', `${JSON.stringify(plan, null, 2)}\n`);
-  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, Object.entries({ build: decision === 'build', tag: candidate.tag, sha: candidate.sha, version: candidate.version, release_tag: candidate.releaseTag }).map(([key, value]) => `${key}=${value}\n`).join(''));
+  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, Object.entries({ build: decision === 'build', tag: candidate.tag, sha: candidate.sha, version: version, upstream_version: candidate.version, release_tag: build.releaseTag }).map(([key, value]) => `${key}=${value}\n`).join(''));
   console.log(JSON.stringify(plan, null, 2));
 }
 
