@@ -115,9 +115,25 @@ jobs:
             exit 1
           fi
           if [ "$RELEASE_VERSION" != "$EXPECTED_VERSION" ]; then
-            RELEASE_VERSION="$RELEASE_VERSION" node --input-type=module -e 'import fs from "node:fs"; for (const path of ["package.json", "apps/desktop/package.json"]) { const manifest = JSON.parse(fs.readFileSync(path, "utf8")); manifest.version = process.env.RELEASE_VERSION; fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + "\n"); }'
+            RELEASE_VERSION="$RELEASE_VERSION" node --input-type=module <<'JS'
+          import fs from 'node:fs'
+          const version = process.env.RELEASE_VERSION
+          const packages = fs.readdirSync('packages', { withFileTypes: true }).flatMap(group => group.isDirectory()
+            ? fs.readdirSync(`packages/${group.name}`, { withFileTypes: true }).filter(entry => entry.isDirectory())
+              .map(entry => `packages/${group.name}/${entry.name}/package.json`)
+            : [])
+          const applications = fs.readdirSync('apps', { withFileTypes: true }).filter(entry => entry.isDirectory())
+            .map(entry => `apps/${entry.name}/package.json`)
+          for (const path of ['package.json', ...packages, ...applications]) {
+            if (!fs.existsSync(path)) continue
+            const manifest = JSON.parse(fs.readFileSync(path, 'utf8'))
+            if (typeof manifest.version !== 'string') continue
+            manifest.version = version
+            fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n')
+          }
+          JS
           fi
-          RELEASE_VERSION="$RELEASE_VERSION" node --input-type=module -e 'import fs from "node:fs"; for (const path of ["package.json", "apps/desktop/package.json"]) { if (JSON.parse(fs.readFileSync(path)).version !== process.env.RELEASE_VERSION) throw new Error(`${path} version differs from release version`); }'
+          RELEASE_VERSION="$RELEASE_VERSION" node --input-type=module -e 'import fs from "node:fs"; const version = process.env.RELEASE_VERSION; const packages = fs.readdirSync("packages", { withFileTypes: true }).flatMap(group => group.isDirectory() ? fs.readdirSync(`packages/${group.name}`, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => `packages/${group.name}/${entry.name}/package.json`) : []); const applications = fs.readdirSync("apps", { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => `apps/${entry.name}/package.json`); for (const path of ["package.json", ...packages, ...applications]) { if (!fs.existsSync(path)) continue; const manifest = JSON.parse(fs.readFileSync(path)); if (typeof manifest.version === "string" && manifest.version !== version) throw new Error(`${path} version differs from release version`); }'
       - name: Build DEB and updater metadata without release credentials
         working-directory: upstream
         env:
